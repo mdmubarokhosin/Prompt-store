@@ -1,0 +1,155 @@
+name: Validate repository documentation
+
+# Lightweight documentation-quality gate. Markdown-only repository, so the
+# workflow deliberately has ZERO external dependencies: the checker below uses
+# Python's standard library only (no pip installs, no external validation tools).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Markdown, links and structure
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run documentation validator
+        shell: python
+        run: |
+          import os, re, sys, glob
+          from urllib.parse import unquote
+
+          errors, warnings = [], []
+          ROOT = os.environ.get("GITHUB_WORKSPACE", os.getcwd())
+
+          def repo(rel):
+              return os.path.join(ROOT, rel)
+
+          def read(path):
+              with open(path, encoding="utf-8") as f:
+                  return f.read()
+
+          def bare_prose(text):
+              """Remove fenced code blocks (verbatim prompts live inside them)
+              and inline code spans, leaving documentation prose for scans."""
+              out, in_fence, fence_len = [], False, 0
+              for ln in text.split("\n"):
+                  m = re.match(r"^(`{3,})", ln)
+                  if m and not in_fence:
+                      in_fence, fence_len = True, len(m.group(1))
+                      continue
+                  if m and in_fence and len(m.group(1)) == fence_len:
+                      in_fence = False
+                      continue
+                  if in_fence:
+                      continue
+                  out.append(re.sub(r"`[^`]*`", "", ln))
+              return "\n".join(out)
+
+          # --- 1. every project README exists and is non-empty ---------------
+          project_dirs = sorted(
+              d for d in os.listdir(repo("prompts"))
+              if os.path.isdir(repo(os.path.join("prompts", d))) and not d.startswith(".")
+          )
+          if not project_dirs:
+              errors.append("prompts/ contains no project folders")
+          for slug in project_dirs:
+              p = repo(os.path.join("prompts", slug, "README.md"))
+              if not os.path.isfile(p):
+                  errors.append("missing project README: prompts/%s/README.md" % slug)
+                  continue
+              text = read(p)
+              if len(text) < 500:
+                  errors.append("project README too small (empty docs?): prompts/%s/README.md" % slug)
+              for heading in ("Complete Original AI Prompt", "Project Category",
+                              "Preview / Demo", "Back to Prompt Store"):
+                  if heading not in text:
+                      errors.append("prompts/%s/README.md misses required section: %s" % (slug, heading))
+              if re.search(r"^(`{3,})\n[\s\S]*?\n\1\s*$", text, re.M) is None:
+                  errors.append("prompts/%s/README.md has no closed fenced prompt block" % slug)
+              # accidental empty project documentation / placeholders
+              # (scan prose only: fenced prompt blocks and quoted rule
+              #  definitions are excluded by design)
+              bare = bare_prose(text)
+              for pat in (r"\bTODO\b", r"\bXXX\b", r"【", r"\bundefined\b", r"\bNaN\b"):
+                  if re.search(pat, bare):
+                      errors.append("prompts/%s/README.md contains placeholder %r" % (slug, pat))
+              # media present
+              assets = repo(os.path.join("prompts", slug, "assets"))
+              if not os.path.isdir(assets) or not any(
+                      os.path.getsize(os.path.join(assets, f)) > 0
+                      for f in os.listdir(assets)):
+                  errors.append("prompts/%s/assets has no media" % slug)
+
+          # --- 2. relative markdown links resolve -----------------------------
+          md_files = [os.path.join(dp, f)
+                      for dp, dn, fn in os.walk(ROOT)
+                      if ".git" not in dp
+                      for f in fn if f.endswith(".md")]
+          link_re = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+          for path in md_files:
+              rel = os.path.relpath(path, ROOT)
+              for target in link_re.findall(read(path)):
+                  if target.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  clean = unquote(target.split("#")[0])
+                  if not clean:
+                      continue  # pure in-page anchor
+                  resolved = os.path.normpath(os.path.join(os.path.dirname(path), clean))
+                  if not os.path.exists(resolved):
+                      errors.append("broken relative link in %s -> %s" % (rel, target))
+
+          # --- 3. relative image/video paths resolve --------------------------
+          img_re = re.compile(r"(?:!\[[^\]]*\]\(|src=\")([^\"))]+)")
+          for path in md_files:
+              rel = os.path.relpath(path, ROOT)
+              for target in img_re.findall(read(path)):
+                  if target.startswith(("http://", "https://", "data:")):
+                      continue
+                  resolved = os.path.normpath(os.path.join(os.path.dirname(path), unquote(target.split("#")[0])))
+                  if not os.path.exists(resolved):
+                      errors.append("missing media referenced in %s -> %s" % (rel, target))
+
+          # --- 4. directory coverage ------------------------------------------
+          root_readme = read(repo("README.md"))
+          for slug in project_dirs:
+              if "prompts/%s/README.md" % slug not in root_readme:
+                  errors.append("root README directory does not list project '%s'" % slug)
+          cat_files = glob.glob(repo(os.path.join("categories", "*.md")))
+          if not cat_files:
+              errors.append("categories/ is empty")
+          for slug in project_dirs:
+              covered = any(("../prompts/%s/README.md" % slug) in read(cf) for cf in cat_files)
+              if not covered:
+                  errors.append("project '%s' not covered by any category" % slug)
+
+          # --- 5. placeholders in root-level docs ------------------------------
+          for name in ("README.md", "MASTER_GUIDE.md", "PROJECT_AUDIT_REPORT.md",
+                       "CHANGELOG.md", "CONTRIBUTING.md", "CODE_OF_CONDUCT.md",
+                       "SECURITY.md"):
+              if not os.path.isfile(repo(name)):
+                  errors.append("missing required root document: %s" % name)
+              else:
+                  bare = bare_prose(read(repo(name)))
+                  for pat in (r"\bTODO\b", r"\bXXX\b", r"【"):
+                      if re.search(pat, bare):
+                          errors.append("%s contains placeholder %r" % (name, pat))
+
+          # --- report ----------------------------------------------------------
+          print("Checked %d markdown files across %d projects." % (len(md_files), len(project_dirs)))
+          for w in warnings:
+              print("WARNING:", w)
+          if errors:
+              for e in errors:
+                  print("ERROR:", e)
+              sys.exit(1)
+          print("VALIDATION PASSED: structure, links, media and placeholders OK.")
